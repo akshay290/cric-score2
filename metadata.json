@@ -1,0 +1,6 @@
+{
+  "name": "CricHeroes | Cricket Match Centre",
+  "description": "Live cricket scoring, match centre, tournaments, and team management with user accounts and admin controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
