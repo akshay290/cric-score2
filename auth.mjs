@@ -3,7 +3,38 @@ import { promisify } from 'node:util';
 
 const scryptAsync = promisify(scrypt);
 
-export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const SESSION_COOKIE_NAME = 'cric_score_session';
+const TOKEN_PATTERN = /^[A-Za-z0-9\-_]{20,200}$/;
+
+export function extractBearerToken(authHeader) {
+  if (typeof authHeader !== 'string') return null;
+  const match = authHeader.match(/^Bearer\s+([A-Za-z0-9\-_]{20,200})$/);
+  return match ? match[1] : null;
+}
+
+export function extractCookieToken(cookieHeader, name = SESSION_COOKIE_NAME) {
+  if (typeof cookieHeader !== 'string' || !cookieHeader) return null;
+  const prefix = name + '=';
+  for (const part of cookieHeader.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed.startsWith(prefix)) continue;
+    const value = trimmed.slice(prefix.length).trim();
+    if (TOKEN_PATTERN.test(value)) return value;
+  }
+  return null;
+}
+
+export function buildSessionCookie(token, maxAgeMs = SESSION_TTL_MS) {
+  const safeMaxAgeMs = Math.max(0, maxAgeMs);
+  const maxAgeSec = Math.floor(safeMaxAgeMs / 1000);
+  const expires = new Date(Date.now() + safeMaxAgeMs).toUTCString();
+  return `${SESSION_COOKIE_NAME}=${token}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=${maxAgeSec}; Expires=${expires}`;
+}
+
+export function buildClearSessionCookie() {
+  return `${SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+}
 
 export const ADMIN_ONLY_ACTIONS = new Set([
   'createTeam',
@@ -116,11 +147,13 @@ export function hashToken(token) {
 
 export function publicUser(row) {
   if (!row) return null;
+  const role = row.role === 'admin' ? 'admin' : 'user';
   return {
     id: row.id,
     name: row.name,
     email: row.email,
-    role: row.role === 'admin' ? 'admin' : 'user',
+    role,
+    isPrimaryAdmin: role === 'admin' && Boolean(row.is_primary_admin),
     city: row.city || '',
     playerId: row.player_id || null,
     createdAt: row.created_at,
@@ -135,6 +168,7 @@ export function createAuthStore(db, env = process.env) {
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
       role TEXT NOT NULL DEFAULT 'user',
+      is_primary_admin INTEGER NOT NULL DEFAULT 0,
       city TEXT NOT NULL DEFAULT '',
       player_id TEXT,
       created_at TEXT NOT NULL
@@ -156,24 +190,33 @@ export function createAuthStore(db, env = process.env) {
     );
   `);
 
+  const userCols = db.prepare('PRAGMA table_info(users)').all();
+  if (!userCols.some(c => c.name === 'is_primary_admin')) {
+    db.exec('ALTER TABLE users ADD COLUMN is_primary_admin INTEGER NOT NULL DEFAULT 0');
+  }
   const sessionCols = db.prepare('PRAGMA table_info(sessions)').all();
   if (!sessionCols.some(c => c.name === 'last_seen_at')) {
     db.exec('ALTER TABLE sessions ADD COLUMN last_seen_at TEXT');
   }
 
   const qCountAdmins = db.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin'");
+  const qCountPrimaryAdmins = db.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND is_primary_admin = 1");
+  const qFindFirstAdmin = db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY created_at ASC, rowid ASC LIMIT 1");
+  const qMarkPrimaryAdmin = db.prepare("UPDATE users SET role = 'admin', is_primary_admin = 1 WHERE id = ?");
+  const qUpdateUserAdminRole = db.prepare('UPDATE users SET role = ? WHERE id = ?');
   const qFindUserByEmail = db.prepare('SELECT * FROM users WHERE email = ?');
   const qFindUserById = db.prepare('SELECT * FROM users WHERE id = ?');
   const qInsertUser = db.prepare(
-    'INSERT INTO users (id, name, email, password_hash, role, city, player_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    'INSERT INTO users (id, name, email, password_hash, role, is_primary_admin, city, player_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
   );
   const qUpdateUserRoleAndPassword = db.prepare(
-    'UPDATE users SET role = ?, password_hash = ?, name = ? WHERE id = ?'
+    'UPDATE users SET role = ?, is_primary_admin = ?, password_hash = ?, name = ? WHERE id = ?'
   );
   const qInsertSession = db.prepare(
     'INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?)'
   );
   const qTouchSession = db.prepare('UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?');
+  const qRefreshSession = db.prepare('UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE token_hash = ?');
   const qGetSession = db.prepare(
     'SELECT u.* , s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?'
   );
@@ -189,6 +232,7 @@ export function createAuthStore(db, env = process.env) {
       u.name,
       u.email,
       u.role,
+      u.is_primary_admin,
       u.city,
       COUNT(s.token_hash) AS session_count,
       MIN(s.created_at) AS signed_in_at,
@@ -207,13 +251,28 @@ export function createAuthStore(db, env = process.env) {
       e.created_at,
       u.name,
       u.email,
-      u.role
+      u.role,
+      u.is_primary_admin
     FROM login_events e
     JOIN users u ON u.id = e.user_id
     ORDER BY e.id DESC
     LIMIT 20
   `);
-  const qListUsers = db.prepare('SELECT id, name, email, role, city, player_id, created_at FROM users ORDER BY created_at ASC');
+  const qListUsers = db.prepare(
+    "SELECT id, name, email, role, is_primary_admin, city, player_id, created_at FROM users ORDER BY is_primary_admin DESC, CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC"
+  );
+
+  // Backfill primary admin on existing databases created before delegation support.
+  const startupEnvPassword = String(env.ADMIN_PASSWORD ?? '').trim();
+  const startupEnvEmail = startupEnvPassword ? (String(env.ADMIN_EMAIL ?? '').trim().toLowerCase() || 'admin@cric-score.local') : null;
+  if (startupEnvEmail) {
+    const envRow = qFindUserByEmail.get(startupEnvEmail);
+    if (envRow) qMarkPrimaryAdmin.run(envRow.id);
+  }
+  if (Number(qCountPrimaryAdmins.get()?.count || 0) === 0) {
+    const firstAdmin = qFindFirstAdmin.get();
+    if (firstAdmin) qMarkPrimaryAdmin.run(firstAdmin.id);
+  }
 
   // Simple in-memory rate limiter for auth endpoints
   const attempts = new Map();
@@ -276,27 +335,55 @@ export function createAuthStore(db, env = process.env) {
     return token;
   }
 
-  function getUserFromHeader(authHeader) {
-    if (typeof authHeader !== 'string') return null;
-    const match = authHeader.match(/^Bearer\s+([A-Za-z0-9\-_]{20,200})$/);
-    if (!match) return null;
-    const tokenHash = hashToken(match[1]);
+  function getUserFromToken(token) {
+    if (typeof token !== 'string' || !TOKEN_PATTERN.test(token)) return null;
+    const tokenHash = hashToken(token);
     const row = qGetSession.get(tokenHash);
     if (!row) return null;
     const now = Date.now();
-    if (Number(row.expires_at) <= now) {
+    const expiresAt = Number(row.expires_at);
+    if (expiresAt <= now) {
       qDeleteSession.run(tokenHash);
       return null;
     }
-    qTouchSession.run(new Date(now).toISOString(), tokenHash);
+    const iso = new Date(now).toISOString();
+    // Extend active sessions when under half the TTL remains so active users aren't dropped abruptly.
+    if (expiresAt - now < SESSION_TTL_MS / 2) {
+      qRefreshSession.run(iso, now + SESSION_TTL_MS, tokenHash);
+    } else {
+      qTouchSession.run(iso, tokenHash);
+    }
     return publicUser(row);
   }
 
+  function getUserFromHeader(authHeader) {
+    const token = extractBearerToken(authHeader);
+    return token ? getUserFromToken(token) : null;
+  }
+
+  function getAuthFromRequest(req) {
+    const authHeader = req?.headers?.authorization;
+    if (typeof authHeader === 'string' && authHeader.trim()) {
+      const token = extractBearerToken(authHeader);
+      const user = token ? getUserFromToken(token) : null;
+      return { user, token, source: token ? 'bearer' : null };
+    }
+    const cookieToken = extractCookieToken(req?.headers?.cookie);
+    if (cookieToken) {
+      const user = getUserFromToken(cookieToken);
+      return { user, token: cookieToken, source: 'cookie' };
+    }
+    return { user: null, token: null, source: null };
+  }
+
+  function revokeToken(token) {
+    if (typeof token !== 'string' || !TOKEN_PATTERN.test(token)) return;
+    qDeleteSession.run(hashToken(token));
+  }
+
   function revokeHeader(authHeader) {
-    if (typeof authHeader !== 'string') return;
-    const match = authHeader.match(/^Bearer\s+([A-Za-z0-9\-_]{20,200})$/);
-    if (!match) return;
-    qDeleteSession.run(hashToken(match[1]));
+    const token = extractBearerToken(authHeader);
+    if (token) revokeToken(token);
   }
 
   async function signup(payload, rateKey = 'global') {
@@ -317,7 +404,7 @@ export function createAuthStore(db, env = process.env) {
     const id = randomUUID();
     const createdAt = new Date().toISOString();
     // Self-registration always receives the non-privileged 'user' role.
-    qInsertUser.run(id, name, email, passwordHash, 'user', city, null, createdAt);
+    qInsertUser.run(id, name, email, passwordHash, 'user', 0, city, null, createdAt);
     const user = publicUser(qFindUserById.get(id));
     const token = issueSession(id, 'signup');
     return { user, token };
@@ -345,7 +432,7 @@ export function createAuthStore(db, env = process.env) {
         throw Object.assign(new Error('An account with this email already exists. Use a different email for the admin account.'), { status: 409 });
       }
       id = randomUUID();
-      qInsertUser.run(id, name, email, passwordHash, 'admin', city, null, new Date().toISOString());
+      qInsertUser.run(id, name, email, passwordHash, 'admin', 1, city, null, new Date().toISOString());
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -373,12 +460,12 @@ export function createAuthStore(db, env = process.env) {
       let userId;
       if (existing) {
         const syncedHash = await hashPassword(envAdmin.password);
-        qUpdateUserRoleAndPassword.run('admin', syncedHash, existing.name || 'Admin', existing.id);
+        qUpdateUserRoleAndPassword.run('admin', 1, syncedHash, existing.name || 'Admin', existing.id);
         userId = existing.id;
       } else {
         userId = randomUUID();
         const syncedHash = await hashPassword(envAdmin.password);
-        qInsertUser.run(userId, 'Admin', email, syncedHash, 'admin', '', null, new Date().toISOString());
+        qInsertUser.run(userId, 'Admin', email, syncedHash, 'admin', 1, '', null, new Date().toISOString());
       }
       const user = publicUser(qFindUserById.get(userId));
       const token = issueSession(userId);
@@ -404,6 +491,35 @@ export function createAuthStore(db, env = process.env) {
     return qListUsers.all().map(publicUser);
   }
 
+  function setUserAdminRole(actorUser, targetUserId, makeAdmin) {
+    if (!actorUser) {
+      throw Object.assign(new Error('Please sign in to continue.'), { status: 401 });
+    }
+    if (actorUser.role !== 'admin' || !actorUser.isPrimaryAdmin) {
+      throw Object.assign(new Error('Only the primary admin can add or remove admins.'), { status: 403 });
+    }
+    const cleanTargetId = String(targetUserId ?? '').trim();
+    if (!cleanTargetId) {
+      throw Object.assign(new Error('Choose a valid user.'), { status: 400 });
+    }
+    if (typeof makeAdmin !== 'boolean') {
+      throw Object.assign(new Error('Specify whether to grant or remove admin access.'), { status: 400 });
+    }
+    const target = qFindUserById.get(cleanTargetId);
+    if (!target) {
+      throw Object.assign(new Error('User not found.'), { status: 404 });
+    }
+    if (target.id === actorUser.id) {
+      throw Object.assign(new Error('You cannot change your own admin role.'), { status: 400 });
+    }
+    const envAdmin = getEnvAdminConfig();
+    if (Boolean(target.is_primary_admin) || (envAdmin && safeEqualString(target.email, envAdmin.email))) {
+      throw Object.assign(new Error('The primary admin cannot be removed.'), { status: 403 });
+    }
+    qUpdateUserAdminRole.run(makeAdmin ? 'admin' : 'user', target.id);
+    return publicUser(qFindUserById.get(target.id));
+  }
+
   function listActiveSessions() {
     const now = Date.now();
     qDeleteExpired.run(now);
@@ -412,6 +528,7 @@ export function createAuthStore(db, env = process.env) {
       name: r.name,
       email: r.email,
       role: r.role === 'admin' ? 'admin' : 'user',
+      isPrimaryAdmin: r.role === 'admin' && Boolean(r.is_primary_admin),
       city: r.city || '',
       sessionCount: Number(r.session_count || 0),
       signedInAt: r.signed_in_at,
@@ -424,6 +541,7 @@ export function createAuthStore(db, env = process.env) {
       name: r.name,
       email: r.email,
       role: r.role === 'admin' ? 'admin' : 'user',
+      isPrimaryAdmin: r.role === 'admin' && Boolean(r.is_primary_admin),
       eventType: r.event_type === 'signup' ? 'signup' : 'login',
       createdAt: r.created_at,
     }));
@@ -433,12 +551,16 @@ export function createAuthStore(db, env = process.env) {
   return {
     hasAdmin,
     status,
+    getUserFromToken,
     getUserFromHeader,
+    getAuthFromRequest,
+    revokeToken,
     revokeHeader,
     signup,
     setupAdmin,
     login,
     listUsers,
+    setUserAdminRole,
     listActiveSessions,
   };
 }

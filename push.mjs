@@ -109,14 +109,28 @@ export function createPushStore(db, env = {}, sender = null) {
     subscriberCount() {
       return Number(countSubs.get()?.count || 0);
     },
+    loggedInSubscriberCount() {
+      try {
+        const row = db.prepare(`
+          SELECT COUNT(DISTINCT ps.endpoint) AS count
+          FROM push_subscriptions ps
+          JOIN sessions s ON s.user_id = ps.user_id
+          WHERE s.expires_at > ?
+        `).get(Date.now());
+        return Number(row?.count || 0);
+      } catch {
+        return 0;
+      }
+    },
     adminSubscriberCount() {
       try {
         const row = db.prepare(`
-          SELECT COUNT(*) AS count
+          SELECT COUNT(DISTINCT ps.endpoint) AS count
           FROM push_subscriptions ps
           JOIN users u ON u.id = ps.user_id
-          WHERE u.role = 'admin'
-        `).get();
+          JOIN sessions s ON s.user_id = u.id
+          WHERE u.role = 'admin' AND s.expires_at > ?
+        `).get(Date.now());
         return Number(row?.count || 0);
       } catch {
         return 0;
@@ -154,14 +168,28 @@ export function createPushStore(db, env = {}, sender = null) {
     async broadcast(payload) {
       return sendToRows(listSubs.all(), payload);
     },
+    async broadcastToLoggedIn(payload) {
+      try {
+        const rows = db.prepare(`
+          SELECT DISTINCT ps.endpoint, ps.keys_json
+          FROM push_subscriptions ps
+          JOIN sessions s ON s.user_id = ps.user_id
+          WHERE s.expires_at > ?
+        `).all(Date.now());
+        return await sendToRows(rows, payload);
+      } catch {
+        return { sent: 0, failed: 0, pruned: 0 };
+      }
+    },
     async broadcastToAdmins(payload) {
       try {
         const rows = db.prepare(`
-          SELECT ps.endpoint, ps.keys_json
+          SELECT DISTINCT ps.endpoint, ps.keys_json
           FROM push_subscriptions ps
           JOIN users u ON u.id = ps.user_id
-          WHERE u.role = 'admin'
-        `).all();
+          JOIN sessions s ON s.user_id = u.id
+          WHERE u.role = 'admin' AND s.expires_at > ?
+        `).all(Date.now());
         return await sendToRows(rows, payload);
       } catch {
         return { sent: 0, failed: 0, pruned: 0 };

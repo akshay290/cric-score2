@@ -107,9 +107,9 @@ test('only 0, 1, 2, 4, 6 bat runs and 1, 2, 4 extra runs are allowed',()=>{
   }
   assert.equal(inningsState(m,0,state.teams).runs,13);
 });
-test('bowler cannot be changed once over starts (including after wide/no-ball) and unlocks next over',()=>{
+test('bowler is locked during an over, prompted after each over, and can bowl up to 2 overs in a row',()=>{
   const {m,teams,state}=fixture();
-  m.overs=2;
+  m.overs=3;
   applyAction(state,'openers',{id:'m',openers:['a1','a2']});
   // Can change before the first ball
   applyAction(state,'bowler',{id:'m',bowlerId:'b4'});
@@ -121,11 +121,27 @@ test('bowler cannot be changed once over starts (including after wide/no-ball) a
   for(let i=0;i<5;i++) applyAction(state,'ball',{id:'m',ball:{runs:1}});
   assert.equal(inningsState(m,0,teams).overStarted,true);
   assert.throws(()=>applyAction(state,'bowler',{id:'m',bowlerId:'b3'}),/once the over has started/);
-  // 6th legal ball completes the over — bowler unlocks, previous bowler blocked
+  // 6th legal ball completes over 1 — next bowler prompt activates and blocks ball 1 of over 2
   applyAction(state,'ball',{id:'m',ball:{runs:0}});
-  assert.equal(inningsState(m,0,teams).overStarted,false);
-  assert.throws(()=>applyAction(state,'bowler',{id:'m',bowlerId:'b4'}),/different bowler/);
+  let s=inningsState(m,0,teams);
+  assert.equal(s.overStarted,false);
+  assert.equal(s.needsNextBowler,true);
+  assert.equal(s.lastCompletedBowlerId,'b4');
+  assert.equal(s.blockedBowlerId,null);
+  assert.throws(()=>applyAction(state,'ball',{id:'m',ball:{runs:1}}),/select the next bowler/);
+  // Same bowler (b4) CAN bowl a 2nd consecutive over
+  applyAction(state,'bowler',{id:'m',bowlerId:'b4'});
+  assert.equal(inningsState(m,0,teams).needsNextBowler,false);
+  assert.equal(inningsState(m,0,teams).currentBowlerId,'b4');
+  // Complete over 2 with b4 — now b4 is blocked from bowling a 3rd consecutive over
+  for(let i=0;i<6;i++) applyAction(state,'ball',{id:'m',ball:{runs:0}});
+  s=inningsState(m,0,teams);
+  assert.equal(s.needsNextBowler,true);
+  assert.equal(s.blockedBowlerId,'b4');
+  assert.throws(()=>applyAction(state,'bowler',{id:'m',bowlerId:'b4'}),/2 overs in a row/);
+  // Choosing another bowler (b3) unlocks over 3
   applyAction(state,'bowler',{id:'m',bowlerId:'b3'});
+  assert.equal(inningsState(m,0,teams).needsNextBowler,false);
   assert.equal(inningsState(m,0,teams).currentBowlerId,'b3');
 });
 test('wicket requires choosing the next batter (out of order supported) and restores cleanly on undo',()=>{
@@ -184,3 +200,52 @@ test('both 1st and 2nd innings require selecting opening batters and bowler befo
   assert.equal(s2.batting.b3.runs,2);
   assert.equal(s2.bowling.a2.runs,2);
 });
+test('single-batter mode keeps one batter on strike until out and uses full roster for all-out',()=>{
+  const {state}=fixture();
+  const created=applyAction(state,'createMatch',{teamAId:'a',teamBId:'b',overs:2,venue:'Local Ground',battingMode:'single',lineupA:['a1','a2','a3'],lineupB:['b1','b2','b3'],tossWinnerId:'a',tossDecision:'bat'});
+  const m=state.matches.find(x=>x.id===created.id);
+  assert.equal(m.battingMode,'single');
+  applyAction(state,'startMatch',{id:m.id,tossWinnerId:'a',tossDecision:'bat',openers:['a2'],bowlerId:'b1'});
+  let s=inningsState(m,0,state.teams);
+  assert.equal(s.singleBatter,true);
+  assert.equal(s.striker,'a2');
+  assert.equal(s.nonStriker,null);
+  assert.equal(s.maxWickets,3);
+  assert.deepEqual(s.availableBatters,['a1','a3']);
+  // Manual swap is blocked in single-batter mode
+  assert.throws(()=>applyAction(state,'ball',{id:m.id,ball:{kind:'swap'}}),/does not rotate/);
+  // Odd runs do NOT rotate strike
+  applyAction(state,'ball',{id:m.id,ball:{runs:1}});
+  assert.equal(inningsState(m,0,state.teams).striker,'a2');
+  // Complete the over with singles — end of over also does NOT rotate strike
+  for(let i=0;i<5;i++) applyAction(state,'ball',{id:m.id,ball:{runs:1}});
+  s=inningsState(m,0,state.teams);
+  assert.equal(s.balls,6);
+  assert.equal(s.striker,'a2');
+  assert.equal(s.batting.a2.runs,6);
+  // Start next over with a different bowler
+  applyAction(state,'bowler',{id:m.id,bowlerId:'b2'});
+  // Wicket requires choosing next batter; nonStriker is ignored in single mode
+  assert.throws(()=>applyAction(state,'ball',{id:m.id,ball:{runs:0,wicket:'Caught'}}),/select the next batter/);
+  applyAction(state,'ball',{id:m.id,ball:{runs:0,wicket:'Caught',out:'nonStriker',nextBatterId:'a3'}});
+  s=inningsState(m,0,state.teams);
+  assert.equal(s.striker,'a3');
+  assert.equal(s.batting.a2.out,'Caught');
+  assert.deepEqual(s.availableBatters,['a1']);
+  // Second wicket leaves last batter (a1) still batting alone (not all out at 2/3)
+  applyAction(state,'ball',{id:m.id,ball:{runs:0,wicket:'Bowled',nextBatterId:'a1'}});
+  s=inningsState(m,0,state.teams);
+  assert.equal(s.wickets,2);
+  assert.equal(s.finished,false);
+  assert.equal(s.striker,'a1');
+  // Final wicket (3rd of 3) ends the innings without needing nextBatterId
+  applyAction(state,'ball',{id:m.id,ball:{runs:0,wicket:'LBW'}});
+  assert.equal(m.innings.length,2);
+  // 2nd innings also uses 1 opening batter + opening bowler
+  applyAction(state,'openers',{id:m.id,openers:['b3'],bowlerId:'a1'});
+  applyAction(state,'ball',{id:m.id,ball:{runs:6}});
+  applyAction(state,'ball',{id:m.id,ball:{runs:1}});
+  assert.equal(m.status,'completed');
+  assert.match(m.result,/B won by 3 wickets/);
+});
+

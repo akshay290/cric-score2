@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { startMatch, appendBall, undoBall, inningsState, settleMatch, bowlingOptions, wicketTypes, isActive, ALLOWED_BAT_RUNS, ALLOWED_EXTRA_RUNS } from './public/engine.js';
+import { startMatch, appendBall, undoBall, inningsState, settleMatch, bowlingOptions, wicketTypes, isActive, isSingleBatter, ALLOWED_BAT_RUNS, ALLOWED_EXTRA_RUNS } from './public/engine.js';
 const id = () => randomUUID();
 const clean = (v, label, max=100) => { const s=String(v ?? '').trim(); if (!s || s.length>max) throw new Error(label + ' is required and must be under ' + (max+1) + ' characters.'); return s; };
 const optional = (v,max=150) => String(v ?? '').trim().slice(0,max);
@@ -34,7 +34,8 @@ function makeMatch(state,p) {
   }
   const tournamentId=p.tournamentId||null;
   if(tournamentId) { const t=find(state.tournaments,tournamentId,'Tournament'); if(!t.teamIds.includes(a.id)||!t.teamIds.includes(b.id)) throw new Error('Both teams must belong to the tournament.'); }
-  const m={id:id(),teamAId:a.id,teamBId:b.id,lineups,bowlingOptions:bowlingOptions(lineups,state.players),overs:overs(p.overs),venue:clean(p.venue,'Venue',100),date:date(p.date||new Date()),tournamentId,
+  const battingMode=p.battingMode==='single'?'single':'pairs';
+  const m={id:id(),teamAId:a.id,teamBId:b.id,lineups,bowlingOptions:bowlingOptions(lineups,state.players),overs:overs(p.overs),battingMode,venue:clean(p.venue,'Venue',100),date:date(p.date||new Date()),tournamentId,
     number:Number(p.number)||state.matches.filter(x=>x.tournamentId===tournamentId).length+1,
     tossWinnerId:[a.id,b.id].includes(p.tossWinnerId)?p.tossWinnerId:a.id,tossDecision:p.tossDecision==='bowl'?'bowl':'bat',
     status:'upcoming',innings:[],revision:0,streamUrl:''};
@@ -211,8 +212,12 @@ export function applyAction(state,type,p={}) {
     m.tossDecision=p.tossDecision==='bowl'?'bowl':'bat'; startMatch(m);
     const s=inningsState(m,0,state.teams);
     if(Array.isArray(p.openers)&&p.openers.some(Boolean)) {
-      const ids=p.openers;
-      if(ids.length!==2||!ids[0]||!ids[1]||ids[0]===ids[1]||ids.some(x=>!s.battingOrder.includes(x))) throw new Error('Choose two different opening batters.');
+      const ids=p.openers.filter(Boolean);
+      if(isSingleBatter(m)) {
+        if(ids.length!==1||!s.battingOrder.includes(ids[0])) throw new Error('Choose an opening batter from the batting team.');
+      } else {
+        if(ids.length!==2||ids[0]===ids[1]||ids.some(x=>!s.battingOrder.includes(x))) throw new Error('Choose two different opening batters.');
+      }
       m.innings[0].openers=ids;
     }
     if(p.bowlerId) {
@@ -224,18 +229,23 @@ export function applyAction(state,type,p={}) {
     if(['ball','undo','bowler','openers','endInnings','editBall'].includes(type)&&p.revision!=null&&p.revision!==m.revision) throw new Error('The match changed. Refresh and try again.');
     if(type==='ball') {
       const ball=validateBall(p.ball||{});
+      const single=isSingleBatter(m);
+      if(single&&ball.kind==='swap') throw new Error('Strike does not rotate in single-batter mode.');
       const innIndex=m.innings.length-1;
       checkFielding(m,innIndex,ball,state.teams);
       if(ball.kind!=='swap') {
+        if(single&&ball.wicket) ball.out='striker';
         const s=inningsState(m,innIndex,state.teams);
         if(!s.timeline.length) {
-          if(!s.openersSelected) throw new Error('Please select opening batters before recording the first delivery.');
+          if(!s.openersSelected) throw new Error(single?'Please select the opening batter before recording the first delivery.':'Please select opening batters before recording the first delivery.');
           if(!m.bowlerId) throw new Error('Please select the opening bowler before recording the first delivery.');
+        } else if(s.needsNextBowler) {
+          throw new Error('Please select the next bowler before recording the first delivery of the new over.');
         }
         if(ball.wicket) {
           const legal=!['wide','noBall'].includes(ball.extra);
           const addedRuns=ball.extra==='wide'?(ball.extraRuns||1):ball.extra==='noBall'?1+(ball.runs||0):ball.extra?(ball.extraRuns||1):(ball.runs||0);
-          const willAllOut=s.wickets+1>=Math.max(1,s.battingOrder.length-1);
+          const willAllOut=s.wickets+1>=s.maxWickets;
           const willEndOvers=legal&&(s.balls+1>=m.overs*6);
           const willReachTarget=s.target!=null&&(s.runs+addedRuns>=s.target);
           const needsNextBatter=!willAllOut&&!willEndOvers&&!willReachTarget&&s.availableBatters.length>0;
@@ -256,14 +266,19 @@ export function applyAction(state,type,p={}) {
       const s=inningsState(m,m.innings.length-1,state.teams);
       if(s.overStarted) throw new Error('Bowler cannot be changed once the over has started.');
       if(!s.bowlingOrder.includes(p.bowlerId)) throw new Error('Choose a bowler from the fielding team.');
-      const last=s.timeline.at(-1);
-      if(last&&s.balls%6===0&&last.bowlerId===p.bowlerId) throw new Error('Choose a different bowler for the next over.');
+      if(s.blockedBowlerId&&s.blockedBowlerId===p.bowlerId) {
+        throw new Error('A bowler cannot bowl more than 2 overs in a row. Choose a different bowler.');
+      }
       m.bowlerId=p.bowlerId; m.revision++;
     }
     if(type==='openers') {
       if(m.status!=='live'||!m.innings.length||m.innings.at(-1).events.length) throw new Error('Opening batters can be set before the first delivery.');
-      const s=inningsState(m,m.innings.length-1,state.teams), ids=p.openers||[];
-      if(ids.length!==2||!ids[0]||!ids[1]||ids[0]===ids[1]||ids.some(x=>!s.battingOrder.includes(x))) throw new Error('Choose two different opening batters.');
+      const s=inningsState(m,m.innings.length-1,state.teams), ids=(p.openers||[]).filter(Boolean);
+      if(isSingleBatter(m)) {
+        if(ids.length!==1||!s.battingOrder.includes(ids[0])) throw new Error('Choose an opening batter from the batting team.');
+      } else {
+        if(ids.length!==2||ids[0]===ids[1]||ids.some(x=>!s.battingOrder.includes(x))) throw new Error('Choose two different opening batters.');
+      }
       m.innings.at(-1).openers=ids;
       if(p.bowlerId!==undefined&&p.bowlerId!==null&&p.bowlerId!=='') {
         if(!s.bowlingOrder.includes(p.bowlerId)) throw new Error('Choose a bowler from the fielding team.');
@@ -278,13 +293,16 @@ export function applyAction(state,type,p={}) {
     if(type==='editBall') {
       const inn=m.innings?.[Number(p.inningsIndex)], n=Number(p.eventIndex);
       if(!inn?.events[n]||inn.events[n].kind==='swap') throw new Error('Ball not found.');
-      const old=inn.events[n]; inn.events[n]={...validateBall(p.ball||{}),bowlerId:old.bowlerId};
+      const old=inn.events[n];
+      const nextBall={...validateBall(p.ball||{}),bowlerId:old.bowlerId};
+      if(isSingleBatter(m)&&nextBall.wicket) nextBall.out='striker';
+      inn.events[n]=nextBall;
       checkFielding(m,Number(p.inningsIndex),inn.events[n],state.teams);
       if(inn.events[n].kind==='swap') throw new Error('Use undo to change a strike adjustment.');
       checkDeliverySequence(m,state.teams);
       m.bowlerId=null; settleMatch(m,state.teams); m.revision++;
     }
-    if(type==='editMatch') {m.venue=clean(p.venue,'Venue',100);m.date=date(p.date);if(m.status==='upcoming'&&p.overs!=null)m.overs=overs(p.overs);m.revision++;}
+    if(type==='editMatch') {m.venue=clean(p.venue,'Venue',100);m.date=date(p.date);if(m.status==='upcoming'){if(p.overs!=null)m.overs=overs(p.overs);if(p.battingMode==='single'||p.battingMode==='pairs')m.battingMode=p.battingMode;}m.revision++;}
     if(type==='stream') {
       const u=optional(p.url,500);
       if(u&&!/^https?:\/\/[^\s]+$/i.test(u)) throw new Error('Enter an http or https stream link.');

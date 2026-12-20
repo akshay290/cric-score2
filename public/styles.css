@@ -314,6 +314,8 @@ input[type=checkbox] { accent-color: var(--red); width: 16px; height: 16px; }
 .search-result b, .profile-choice { font-size: 14px; }
 .search-result small, .profile-choice small, .cart-row small { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .profile-choice { width: 100%; border: 0; border-bottom: 1px solid #e8ebef; background: #fff; text-align: left; }
+.profile-choice:not(:disabled):hover { background: #f8f9fb; }
+.profile-choice:disabled { opacity: .48; cursor: not-allowed; }
 .profile-list { display: grid; }
 .cart-total { display: flex; justify-content: space-between; font-weight: 700; }
 .quantity { display: flex; gap: 8px; align-items: center; font-size: 14px; }

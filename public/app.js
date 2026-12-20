@@ -3,7 +3,7 @@ import { scorerPage,overlayPage } from './scorer.js';
 import { storePage } from './store.js';
 import { modalView,lineupFields,searchResults,products } from './forms.js';
 import { match,esc } from './ui.js';
-import { isActive } from './engine.js';
+import { isActive, isSingleBatter, inningsState } from './engine.js';
 const app=document.querySelector('#app'), modalRoot=document.querySelector('#modal-root'), toastEl=document.querySelector('#toast');
 const read=(k,f)=>{try{return JSON.parse(localStorage.getItem(k))??f;}catch{return f;}};
 const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v));}catch{}};
@@ -25,7 +25,8 @@ async function initPWA(){
   window.addEventListener('appinstalled',()=>{deferredInstallPrompt=null;ui.pwa.canInstall=false;ui.pwa.installed=true;if(ui.modal==='pwaModal') replaceModal('pwaModal');render();toast('Cric-Score installed!');});
   if('serviceWorker' in navigator){
     try{
-      swRegistration=await navigator.serviceWorker.register('/sw.js');
+      swRegistration=await navigator.serviceWorker.register('/sw.js',{updateViaCache:'none'});
+      swRegistration.update().catch(()=>{});
       if(pushSupported()){
         const sub=await swRegistration.pushManager.getSubscription();
         ui.pwa.subscribed=Boolean(sub);
@@ -35,6 +36,7 @@ async function initPWA(){
   }
 }
 async function subscribePush(){
+  if(!ui.user){replaceModal('auth',{tab:'login',error:'Please sign in to enable live notifications.'});return;}
   if(!pushSupported()){toast('Push notifications are not supported in this browser.');return;}
   try{
     const perm=await Notification.requestPermission();
@@ -45,7 +47,7 @@ async function subscribePush(){
     if(!keyRes.ok) throw new Error('Could not load push configuration.');
     const { publicKey }=await keyRes.json();
     const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:urlBase64ToUint8Array(publicKey)});
-    const saveRes=await fetch('/api/push/subscribe',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify(sub.toJSON())});
+    const saveRes=await fetch('/api/push/subscribe',{method:'POST',credentials:'same-origin',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify(sub.toJSON())});
     if(!saveRes.ok){const err=await saveRes.json().catch(()=>({}));throw new Error(err.error||'Could not enable notifications.');}
     ui.pwa.subscribed=true;
     if(isAdmin()) loadAdminUsers();
@@ -55,19 +57,19 @@ async function subscribePush(){
   }catch(e){toast(e.message||'Could not enable notifications.');}
 }
 async function syncPushIdentity(){
-  if(!pushSupported()) return;
+  if(!ui.user||!pushSupported()) return;
   try{
     const reg=swRegistration||await navigator.serviceWorker.ready;
     swRegistration=reg;
     const sub=await reg.pushManager.getSubscription();
     if(!sub) return;
-    await fetch('/api/push/subscribe',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify(sub.toJSON())});
+    await fetch('/api/push/subscribe',{method:'POST',credentials:'same-origin',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify(sub.toJSON())});
   }catch{}
 }
 async function loadAdminUsers(showToast=false){
   if(!isAdmin()){ui.adminUsers=null;ui.adminUsersError='';return;}
   try{
-    const r=await fetch('/api/admin/active-users',{headers:authHeaders()});
+    const r=await fetch('/api/admin/active-users',{credentials:'same-origin',headers:authHeaders()});
     if(!r.ok){
       const err=await r.json().catch(()=>({}));
       ui.adminUsersError=err.error||'Could not load logged-in users.';
@@ -81,6 +83,21 @@ async function loadAdminUsers(showToast=false){
     ui.adminUsersError='Unable to load logged-in users.';
     if(route().split('/')[0]==='profile') render();
   }
+}
+async function setAdminRole(userId,makeAdmin){
+  if(!ui.user?.isPrimaryAdmin){toast('Only the primary admin can add or remove admins.');return;}
+  if(busy) return;
+  busy=true;
+  try{
+    const r=await fetch('/api/admin/users/role',{method:'POST',credentials:'same-origin',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({userId,makeAdmin})});
+    const data=await r.json().catch(()=>({}));
+    if(!r.ok){toast(data.error||'Could not update admin access.');return;}
+    if(ui.adminUsers&&Array.isArray(data.users)) ui.adminUsers={...ui.adminUsers,users:data.users};
+    await loadAdminUsers();
+    render();
+    toast(makeAdmin?`${data.user?.name||'User'} is now an admin.`:`Removed admin access from ${data.user?.name||'user'}.`);
+  }catch{toast('Unable to reach the server. Please try again.');}
+  finally{busy=false;}
 }
 function syncAdminPoll(){
   clearInterval(adminPollTimer);adminPollTimer=null;
@@ -107,12 +124,12 @@ async function testPush(){
     const reg=swRegistration||await navigator.serviceWorker.ready;
     const sub=await reg.pushManager.getSubscription();
     if(!sub){toast('Enable live alerts first.');return;}
-    const r=await fetch('/api/push/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(sub.toJSON())});
+    const r=await fetch('/api/push/test',{method:'POST',credentials:'same-origin',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify(sub.toJSON())});
     if(!r.ok){const err=await r.json().catch(()=>({}));throw new Error(err.error||'Could not send test alert.');}
     toast('Test alert sent!');
   }catch(e){toast(e.message||'Could not send test alert.');}
 }
-function authHeaders(extra={}){return authToken?{...extra,Authorization:'Bearer '+authToken}:{...extra};}
+function authHeaders(extra={}){const h={...extra,'X-Requested-With':'Cric-Score'};if(authToken)h.Authorization='Bearer '+authToken;return h;}
 function isAdmin(){return ui.user?.role==='admin';}
 function updateActor(){if(!state?.profiles.some(p=>p.id===ui.profileId)) ui.profileId=null;ui.actor=ui.user?.id||ui.profileId||guest;}
 function route(){return location.hash.slice(1)||'matches';}
@@ -144,7 +161,7 @@ function render(){
 }
 async function loadAuth(){
   try{
-    const r=await fetch('/api/auth/me',{headers:authHeaders()});
+    const r=await fetch('/api/auth/me',{credentials:'same-origin',headers:authHeaders()});
     if(!r.ok) return;
     const data=await r.json();
     ui.user=data.user||null;
@@ -185,12 +202,15 @@ window.addEventListener('hashchange',()=>{closeModal();ui.mobileMenu=false;if(is
 async function act(type,payload={},opts={}){
   if(busy) return null;
   busy=true;
+  const usedToken=authToken;
   try{
-    const r=await fetch('/api/action',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({type,payload})});
+    const r=await fetch('/api/action',{method:'POST',credentials:'same-origin',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({type,payload})});
     const data=await r.json();
     if(r.status===401){
-      ui.user=null;authToken=null;render();
-      replaceModal('auth',{tab:'login',error:data.error||'Please sign in to continue.'});
+      if(usedToken===authToken){
+        ui.user=null;authToken=null;ui.adminUsers=null;ui.adminUsersError='';syncAdminPoll();render();
+        replaceModal('auth',{tab:'login',error:data.error||'Please sign in to continue.'});
+      }
       return null;
     }
     if(!r.ok) throw new Error(data.error||'Could not save changes.');
@@ -206,7 +226,7 @@ async function submitAuth(endpoint,payload,successMessage){
   if(busy) return;
   busy=true;
   try{
-    const r=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    const r=await fetch(endpoint,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-Requested-With':'Cric-Score'},body:JSON.stringify(payload)});
     const data=await r.json();
     if(!r.ok){showAuthError(data.error||'Authentication failed.');return;}
     authToken=data.token||null;
@@ -223,9 +243,24 @@ async function submitAuth(endpoint,payload,successMessage){
   finally{busy=false;}
 }
 function matchAction(id){const m=match(state,id);return {id,revision:m?.revision};}
+function maybePromptNextBowler(id){
+  if(!isAdmin()) return false;
+  const m=match(state,id);
+  if(!m||m.status!=='live'||!m.innings?.length) return false;
+  const st=inningsState(m,m.innings.length-1,state.teams);
+  if(st?.needsNextBowler){
+    if(ui.modal==='nextBowler'&&ui.modalData?.id===id) return true;
+    if(ui.modal) replaceModal('nextBowler',{id}); else openModal('nextBowler',{id});
+    return true;
+  }
+  return false;
+}
 async function score(id,ball,close=false){
+  if(ball?.kind!=='swap'&&maybePromptNextBowler(id)) return;
   const res=await act('ball',{...matchAction(id),ball},{close,message:''});
-  if(res&&match(state,id)?.status==='completed') toast('Match completed.');
+  if(!res) return;
+  if(match(state,id)?.status==='completed') toast('Match completed.');
+  else maybePromptNextBowler(id);
 }
 function updateLineups(){
   const form=modalRoot.querySelector('[data-form=createMatch]');if(!form)return;
@@ -280,7 +315,10 @@ function updateStartFormPlayers(){
   const bowlId=batId===m.teamAId?m.teamBId:m.teamAId;
   const batOpts=(m.lineups?.[batId]||state.teams.find(t=>t.id===batId)?.playerIds||[]).map(pid=>`<option value="${esc(pid)}">${esc(state.players.find(p=>p.id===pid)?.name||'Unknown player')}</option>`).join('');
   const bowlOpts=(m.lineups?.[bowlId]||state.teams.find(t=>t.id===bowlId)?.playerIds||[]).map(pid=>`<option value="${esc(pid)}">${esc(state.players.find(p=>p.id===pid)?.name||'Unknown player')}</option>`).join('');
-  wrap.innerHTML=`<div class="form-grid"><label class="field"><span>Opening striker</span><select name="striker" required><option value="">Select striker…</option>${batOpts}</select></label><label class="field"><span>Opening non-striker</span><select name="nonStriker" required><option value="">Select non-striker…</option>${batOpts}</select></label></div><label class="field"><span>Opening bowler</span><select name="bowlerId" required><option value="">Select opening bowler…</option>${bowlOpts}</select></label>`;
+  const openerHtml=isSingleBatter(m)
+    ? `<label class="field"><span>Opening batter</span><select name="striker" required><option value="">Select opening batter…</option>${batOpts}</select></label>`
+    : `<div class="form-grid"><label class="field"><span>Opening striker</span><select name="striker" required><option value="">Select striker…</option>${batOpts}</select></label><label class="field"><span>Opening non-striker</span><select name="nonStriker" required><option value="">Select non-striker…</option>${batOpts}</select></label></div>`;
+  wrap.innerHTML=`${openerHtml}<label class="field"><span>Opening bowler</span><select name="bowlerId" required><option value="">Select opening bowler…</option>${bowlOpts}</select></label>`;
 }
 document.addEventListener('click',async e=>{
   const a=e.target.closest('[data-action]');
@@ -324,6 +362,7 @@ document.addEventListener('click',async e=>{
   if(action==='toggleArchived'){ui.showArchived=!ui.showArchived;render();return;}
   if(action==='authTab'){replaceModal('auth',{tab:a.dataset.tab||'login'});return;}
   if(action==='refreshAdminUsers'){await loadAdminUsers(true);return;}
+  if(action==='setAdminRole'){await setAdminRole(id,a.dataset.admin==='1');return;}
   if(action==='logout'){
     let pushEndpoint=null;
     try{
@@ -333,7 +372,7 @@ document.addEventListener('click',async e=>{
         pushEndpoint=sub?.endpoint||null;
       }
     }catch{}
-    try{await fetch('/api/auth/logout',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({pushEndpoint})});}catch{}
+    try{await fetch('/api/auth/logout',{method:'POST',credentials:'same-origin',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({pushEndpoint})});}catch{}
     authToken=null;ui.user=null;ui.adminUsers=null;ui.adminUsersError='';ui.showArchived=false;syncAdminPoll();
     closeModal();render();toast('Signed out.');return;
   }
@@ -347,19 +386,29 @@ document.addEventListener('click',async e=>{
   if(action==='restoreMatch'){await act('restoreMatch',{id},{close:true,message:'Match restored.'});return;}
   if(action==='archiveListing'){await act('archiveListing',{id},{close:true,message:'Listing archived.'});return;}
   if(action==='restoreListing'){await act('restoreListing',{id},{close:true,message:'Listing restored.'});return;}
+  if(action==='pickNextBowler'){
+    if(!isAdmin()){toast('Only an admin can score matches.');return;}
+    const bowlerId=a.dataset.bowlerId;
+    if(!bowlerId) return;
+    const res=await act('bowler',{...matchAction(id),bowlerId},{close:true,message:'Next over started.'});
+    if(!res) render();
+    return;
+  }
   if(action==='scoreRun'){
     if(!isAdmin()){if(!ui.user)replaceModal('auth',{tab:'login',error:'Please sign in as an admin to score matches.'});else toast('Only an admin can score matches.');return;}
+    if(maybePromptNextBowler(id)) return;
     const runs=Number(a.dataset.value);
     if((runs===4||runs===6)&&ui.trackDirection){openModal('shot',{id,runs});return;}
     await score(id,{runs});return;
   }
   if(action==='swap'){
     if(!isAdmin()){if(!ui.user)replaceModal('auth',{tab:'login',error:'Please sign in as an admin to score matches.'});else toast('Only an admin can score matches.');return;}
+    if(isSingleBatter(match(state,id))){toast('Strike does not rotate in single-batter mode.');return;}
     await score(id,{kind:'swap'});return;
   }
   if(action==='undo'){
     if(!isAdmin()){if(!ui.user)replaceModal('auth',{tab:'login',error:'Please sign in as an admin to score matches.'});else toast('Only an admin can score matches.');return;}
-    await act('undo',matchAction(id),{message:'Last delivery undone.'});return;
+    await act('undo',matchAction(id),{close:ui.modal==='nextBowler',message:'Last delivery undone.'});return;
   }
   if(action==='shotDirection'){
     const f=modalRoot.querySelector('form');f.elements.direction.value=a.dataset.value;
@@ -382,7 +431,7 @@ document.addEventListener('click',async e=>{
     const res=await act('order',{items},{close:true,message:'Demo order recorded.'});
     if(res){ui.cart={};save('cricket-cart',{});render();}return;
   }
-  const adminModals=['createTeam','editTeam','createPlayer','editPlayer','confirmDeleteTeam','confirmDeletePlayer','confirmDeleteTournament','confirmDeleteMatch','confirmDeleteListing','createMatch','createTournament','editTournament','startMatch','openers','extra','wicket','editBall','editMatch','stream','endInnings','listing','editListing'];
+  const adminModals=['createTeam','editTeam','createPlayer','editPlayer','confirmDeleteTeam','confirmDeletePlayer','confirmDeleteTournament','confirmDeleteMatch','confirmDeleteListing','createMatch','createTournament','editTournament','startMatch','openers','nextBowler','extra','wicket','editBall','editMatch','stream','endInnings','listing','editListing'];
   if(adminModals.includes(action)&&!isAdmin()){
     if(!ui.user){replaceModal('auth',{tab:'login',error:'Please sign in as an admin to manage this item.'});}
     else{toast('Only an admin can perform this action.');}
@@ -392,7 +441,8 @@ document.addEventListener('click',async e=>{
   if(signInModals.includes(action)&&!ui.user){
     replaceModal('auth',{tab:'login',error:'Please sign in to continue.'});return;
   }
-  const modalActions=['auth','account','pwaModal','confirmDeleteTeam','confirmDeletePlayer','confirmDeleteTournament','confirmDeleteMatch','confirmDeleteListing','createMatch','createTeam','editTeam','createPlayer','editPlayer','createTournament','editTournament','startMatch','openers','extra','wicket','editBall','editMatch','stream','shareMatch','overlay','endInnings','listing','editListing','profile','newProfile','editProfile','post','search','cart'];
+  if((action==='extra'||action==='wicket')&&maybePromptNextBowler(id)) return;
+  const modalActions=['auth','account','pwaModal','confirmDeleteTeam','confirmDeletePlayer','confirmDeleteTournament','confirmDeleteMatch','confirmDeleteListing','createMatch','createTeam','editTeam','createPlayer','editPlayer','createTournament','editTournament','startMatch','openers','nextBowler','extra','wicket','editBall','editMatch','stream','shareMatch','overlay','endInnings','listing','editListing','profile','newProfile','editProfile','post','search','cart'];
   if(modalActions.includes(action)){
     const data={id,tournament:a.dataset.tournament,type:a.dataset.type,tab:a.dataset.tab,innings:Number(a.dataset.innings||0),index:Number(a.dataset.index||0)};
     if(ui.modal)replaceModal(action,data);else openModal(action,data);return;
@@ -499,9 +549,15 @@ document.addEventListener('submit',async e=>{
     return;
   }
   if(type==='endInnings'){await act(type,matchAction(p.id),{close:true,message:'Innings ended.'});return;}
-  if(type==='openers'){await act(type,{...matchAction(p.id),openers:[p.striker,p.nonStriker],bowlerId:p.bowlerId||undefined},{close:true,message:'Opening batters and bowler set.'});return;}
+  if(type==='openers'){
+    const single=isSingleBatter(match(state,p.id));
+    const openers=single?[p.striker]:[p.striker,p.nonStriker];
+    await act(type,{...matchAction(p.id),openers,bowlerId:p.bowlerId||undefined},{close:true,message:single?'Opening batter and bowler set.':'Opening batters and bowler set.'});return;
+  }
   if(type==='startMatch'){
-    const r=await act(type,{id:p.id,tossWinnerId:p.tossWinnerId,tossDecision:p.tossDecision,openers:[p.striker,p.nonStriker],bowlerId:p.bowlerId},{close:true,message:'Match started.'});if(r)go('score/'+p.id);return;
+    const single=isSingleBatter(match(state,p.id));
+    const openers=single?[p.striker]:[p.striker,p.nonStriker];
+    const r=await act(type,{id:p.id,tossWinnerId:p.tossWinnerId,tossDecision:p.tossDecision,openers,bowlerId:p.bowlerId},{close:true,message:'Match started.'});if(r)go('score/'+p.id);return;
   }
   if(type==='profileForm'){
     const r=await act('profile',p,{close:true,message:'Local profile saved.'});
@@ -551,6 +607,7 @@ try{
   initPWA();
   await loadAuth();
   await refresh();
+  if(isAdmin()&&route().split('/')[0]==='profile'){loadAdminUsers();syncAdminPoll();}
   const events=new EventSource('/api/events');
   events.onmessage=async e=>{
     const target=Number(e.data);

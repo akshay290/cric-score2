@@ -123,11 +123,18 @@ test('buildMatchNotifications triggers on start, wickets, milestones, and result
   assert.equal(resultAlerts[0].body, 'Team Khushbu won by 10 runs');
 });
 
-test('broadcastToAdmins delivers alerts strictly to admin-linked subscriptions and clears on logout', async () => {
+test('broadcastToAdmins delivers alerts strictly to admin-linked subscriptions with active sessions and clears on logout', async () => {
   const db = new DatabaseSync(':memory:');
+  const future = Date.now() + 60_000;
+  const past = Date.now() - 60_000;
   db.exec(`
     CREATE TABLE users (id TEXT PRIMARY KEY, role TEXT NOT NULL);
-    INSERT INTO users (id, role) VALUES ('u-admin', 'admin'), ('u-member', 'user');
+    CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
+    INSERT INTO users (id, role) VALUES ('u-admin', 'admin'), ('u-admin-expired', 'admin'), ('u-member', 'user');
+    INSERT INTO sessions (token_hash, user_id, expires_at) VALUES
+      ('s-admin', 'u-admin', ${future}),
+      ('s-admin-old', 'u-admin-expired', ${past}),
+      ('s-member', 'u-member', ${future});
   `);
   const delivered = [];
   const store = createPushStore(db, {}, async (sub, body) => {
@@ -135,10 +142,11 @@ test('broadcastToAdmins delivers alerts strictly to admin-linked subscriptions a
   });
 
   store.saveSubscription(makeValidSub('https://push.example.com/admin'), 'u-admin');
+  store.saveSubscription(makeValidSub('https://push.example.com/admin-expired'), 'u-admin-expired');
   store.saveSubscription(makeValidSub('https://push.example.com/member'), 'u-member');
   store.saveSubscription(makeValidSub('https://push.example.com/anon'), null);
 
-  assert.equal(store.subscriberCount(), 3);
+  assert.equal(store.subscriberCount(), 4);
   assert.equal(store.adminSubscriberCount(), 1);
 
   const stats = await store.broadcastToAdmins({ title: 'User logged in', body: 'Member signed in.' });
@@ -153,6 +161,48 @@ test('broadcastToAdmins delivers alerts strictly to admin-linked subscriptions a
   // Admin logout unlinks only the admin's subscription
   store.clearSubscriptionUser('https://push.example.com/admin', 'u-admin');
   assert.equal(store.adminSubscriberCount(), 0);
-  assert.equal(store.subscriberCount(), 3);
+  assert.equal(store.subscriberCount(), 4);
 });
 
+test('broadcastToLoggedIn delivers once per device strictly to users with active sessions', async () => {
+  const db = new DatabaseSync(':memory:');
+  const future = Date.now() + 60_000;
+  const past = Date.now() - 60_000;
+  db.exec(`
+    CREATE TABLE users (id TEXT PRIMARY KEY, role TEXT NOT NULL);
+    CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
+    INSERT INTO users (id, role) VALUES ('u-admin', 'admin'), ('u-member', 'user'), ('u-expired', 'user');
+    INSERT INTO sessions (token_hash, user_id, expires_at) VALUES
+      ('s-admin-1', 'u-admin', ${future}),
+      ('s-member-1', 'u-member', ${future}),
+      ('s-member-2', 'u-member', ${future}),
+      ('s-expired-1', 'u-expired', ${past});
+  `);
+  const delivered = [];
+  const store = createPushStore(db, {}, async (sub, body) => {
+    delivered.push({ endpoint: sub.endpoint, payload: JSON.parse(body) });
+  });
+
+  store.saveSubscription(makeValidSub('https://push.example.com/admin'), 'u-admin');
+  store.saveSubscription(makeValidSub('https://push.example.com/member'), 'u-member');
+  store.saveSubscription(makeValidSub('https://push.example.com/expired'), 'u-expired');
+  store.saveSubscription(makeValidSub('https://push.example.com/anon'), null);
+
+  assert.equal(store.subscriberCount(), 4);
+  assert.equal(store.loggedInSubscriberCount(), 2);
+
+  const stats = await store.broadcastToLoggedIn({ title: 'Match started!', body: 'Live now.' });
+  assert.equal(stats.sent, 2);
+  assert.deepEqual(
+    delivered.map(d => d.endpoint).sort(),
+    ['https://push.example.com/admin', 'https://push.example.com/member'],
+  );
+
+  // Logout unlinks the member's device so they stop receiving alerts
+  store.clearSubscriptionUser('https://push.example.com/member', 'u-member');
+  assert.equal(store.loggedInSubscriberCount(), 1);
+  delivered.length = 0;
+  const afterLogout = await store.broadcastToLoggedIn({ title: 'WICKET!', body: 'Out.' });
+  assert.equal(afterLogout.sent, 1);
+  assert.equal(delivered[0].endpoint, 'https://push.example.com/admin');
+});

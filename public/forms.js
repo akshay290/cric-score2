@@ -1,5 +1,5 @@
 import { esc,icon,team,player,match,tour,crest,avatar,button,linkBtn } from './ui.js';
-import { wicketTypes, extraNames, inningsState, isActive } from './engine.js';
+import { wicketTypes, extraNames, inningsState, oversText, isActive, isSingleBatter } from './engine.js';
 const field=(label,name,control,hint='')=>`<label class="field"><span>${esc(label)}</span>${control}${hint?`<small>${esc(hint)}</small>`:''}</label>`;
 const input=(name,value='',attrs='')=>`<input name="${name}" value="${esc(value)}" ${attrs}>`;
 const options=(list,value)=>list.map(([v,l])=>`<option value="${esc(v)}" ${String(v)===String(value)?'selected':''}>${esc(l)}</option>`).join('');
@@ -24,6 +24,7 @@ function matchForm(s,data) {
     `<div class="form-grid">${field('Team A','teamAId',select('teamAId',teams,a,'required data-match-team'))}${field('Team B','teamBId',select('teamBId',teams,b,'required data-match-team'))}</div>`+
     `<div data-lineups>${lineupFields(s,a,'lineupA')}${lineupFields(s,b,'lineupB')}</div>`+
     `<div class="form-grid">${field('Overs per side','overs',input('overs',t?.overs||20,'type="number" min="1" max="100" required'))}${field('Match date and time','date',dateInput(new Date()))}</div>`+
+    field('Batting format','battingMode',select('battingMode',[['pairs','Standard (2 batters)'],['single','Single batter (1 batter at a time)']],'pairs'),'In single-batter mode, only one batter plays and strike stays with them until they are out.')+
     field('Ground or venue','venue',input('venue',t?.venue||'','required maxlength="100" placeholder="Enter ground name"'))+
     `<div class="form-grid">${field('Toss winner','tossWinnerId',select('tossWinnerId',teams,a,'data-toss-winner'))}${field('Elected to','tossDecision',select('tossDecision',[['bat','Bat first'],['bowl','Bowl first']],'bat'))}</div>`,
     submit('Schedule','schedule')+submit('Start match','start'));
@@ -59,21 +60,28 @@ function startForm(s,id) {
   const bowlId=batId===m.teamAId?m.teamBId:m.teamAId;
   const batLineup=(m.lineups?.[batId]||team(s,batId).playerIds||[]).map(pid=>[pid,player(s,pid)]);
   const bowlLineup=(m.lineups?.[bowlId]||team(s,bowlId).playerIds||[]).map(pid=>[pid,player(s,pid)]);
+  const single=isSingleBatter(m);
+  const openerFields=single
+    ? field('Opening batter','striker',select('striker',[['','Select opening batter…'],...batLineup],'','required'))
+    : `<div class="form-grid">${field('Opening striker','striker',select('striker',[['','Select striker…'],...batLineup],'','required'))}${field('Opening non-striker','nonStriker',select('nonStriker',[['','Select non-striker…'],...batLineup],'','required'))}</div>`;
   return form('startMatch',
     field('Toss winner','tossWinnerId',select('tossWinnerId',ts,winner,'data-start-toss'))+
     field('Elected to','tossDecision',select('tossDecision',[['bat','Bat first'],['bowl','Bowl first']],m.tossDecision,'data-start-toss'))+
-    `<div data-start-players><div class="form-grid">${field('Opening striker','striker',select('striker',[['','Select striker…'],...batLineup],'','required'))}${field('Opening non-striker','nonStriker',select('nonStriker',[['','Select non-striker…'],...batLineup],'','required'))}</div>`+
+    `<div data-start-players>${openerFields}`+
     field('Opening bowler','bowlerId',select('bowlerId',[['','Select opening bowler…'],...bowlLineup],'','required'))+`</div>`,
     submit('Start scoring'),`data-id="${id}"`);
 }
 function openerForm(s,id) {
   const m=match(s,id), st=inningsState(m,m.innings.length-1,s.teams);
+  const single=isSingleBatter(m);
   const batChoices=st.battingOrder.map(pid=>[pid,player(s,pid)]);
   const bowlChoices=st.bowlingOrder.map(pid=>[pid,player(s,pid)]);
   const savedOpeners=st.openersSelected?m.innings.at(-1).openers:['',''];
   return form('openers',
-    field('Opening striker','striker',select('striker',[['','Select striker…'],...batChoices],savedOpeners[0],'required'))+
-    field('Opening non-striker','nonStriker',select('nonStriker',[['','Select non-striker…'],...batChoices],savedOpeners[1],'required'))+
+    (single
+      ? field('Opening batter','striker',select('striker',[['','Select opening batter…'],...batChoices],savedOpeners[0],'required'))
+      : field('Opening striker','striker',select('striker',[['','Select striker…'],...batChoices],savedOpeners[0],'required'))+
+        field('Opening non-striker','nonStriker',select('nonStriker',[['','Select non-striker…'],...batChoices],savedOpeners[1],'required')))+
     field('Opening bowler','bowlerId',select('bowlerId',[['','Select opening bowler…'],...bowlChoices],m.bowlerId||'','required')),
     submit('Start innings'),`data-id="${id}"`);
 }
@@ -91,8 +99,9 @@ function ballForm(s,type,data) {
     `<div data-extra-runs>${field('Extra runs','extraRuns',select('extraRuns',[1,2,4].map(n=>[n,n]),1))}</div><div data-bat-runs hidden>${field('Runs off the bat','runs',select('runs',[0,1,2,4,6].map(n=>[n,n]),0))}</div>`,
     submit('Record extra'),`data-id="${data.id}"`);
   if(type==='wicket') {
+    const single=isSingleBatter(m);
     const available=(current?.availableBatters||[]).map(id=>[id,player(s,id)]);
-    const willAllOut=Boolean(current&&current.wickets+1>=Math.max(1,current.battingOrder.length-1));
+    const willAllOut=Boolean(current&&current.wickets+1>=current.maxWickets);
     const isFinalBall=Boolean(current&&current.balls+1>=m.overs*6);
     const hideNext=willAllOut||!available.length||isFinalBall;
     const nextBatterNote=willAllOut||!available.length
@@ -102,7 +111,7 @@ function ballForm(s,type,data) {
       : '';
     return form('wicket',
       field('Dismissal','wicket',select('wicket',wicketTypes.map(x=>[x,x]),'Caught'))+
-      field('Batter dismissed','out',select('out',[['striker','Striker'],['nonStriker','Non-striker']],'striker'))+
+      (single?'<input type="hidden" name="out" value="striker">':field('Batter dismissed','out',select('out',[['striker','Striker'],['nonStriker','Non-striker']],'striker')))+
       field('Delivery','extra',select('extra',[['','Legal delivery'],['wide','Wide'],['noBall','No ball'],['bye','Bye'],['legBye','Leg bye']],'','data-wicket-extra'))+
       field('Fielder','fielderId',select('fielderId',fielders,''))+
       `<div data-wicket-bat>${field('Completed bat runs','runs',select('runs',[0,1,2,4,6].map(n=>[n,n]),0),'Use completed runs for a run out.')}</div><div data-wicket-extras hidden>${field('Extra runs','extraRuns',select('extraRuns',[1,2,4].map(n=>[n,n]),1))}</div>`+
@@ -111,6 +120,7 @@ function ballForm(s,type,data) {
       ,submit('Record wicket'),`data-id="${data.id}"`);
   }
   const e=existing||{};
+  const single=isSingleBatter(m);
   let editNextChoices=[];
   if(m&&e.wicket) {
     const inn=m.innings?.[data.innings];
@@ -123,7 +133,7 @@ function ballForm(s,type,data) {
     field('Extra','extra',select('extra',[['','None'],...Object.entries(extraNames).map(([v,l])=>[v,{wide:'Wide',noBall:'No ball',bye:'Bye',legBye:'Leg bye'}[v]])],e.extra||''))+
     field('Extra runs','extraRuns',select('extraRuns',[1,2,4].map(n=>[n,n]),[1,2,4].includes(e.extraRuns)?e.extraRuns:1))+
     field('Dismissal','wicket',select('wicket',[['','None'],...wicketTypes.map(x=>[x,x])],e.wicket||''))+
-    field('Batter dismissed','out',select('out',[['striker','Striker'],['nonStriker','Non-striker']],e.out||'striker'))+
+    (single?'<input type="hidden" name="out" value="striker">':field('Batter dismissed','out',select('out',[['striker','Striker'],['nonStriker','Non-striker']],e.out||'striker')))+
     field('Fielder','fielderId',select('fielderId',fielders,e.fielderId||''))+
     (editNextChoices.length?field('Next batter','nextBatterId',select('nextBatterId',[['','Auto (batting order)'],...editNextChoices],e.nextBatterId||'')):'')+
     input('direction',e.direction??'','type="hidden"'),
@@ -198,7 +208,7 @@ export function modalView(s,ui,type,data={}) {
       <div class="account-summary">${avatar(u.name,44)}<div><b>${esc(u.name)} <span class="role-badge role-${u.role==='admin'?'admin':'user'}">${u.role==='admin'?'Admin':'User'}</span></b><small>${esc(u.email)}</small></div></div>
       ${u.role==='admin'
         ? `<div class="auth-note">You are signed in as <strong>Admin</strong>. You can add, edit, archive, restore, and delete teams, players, tournaments, and matches, and track logged-in users.</div><div class="panel-actions">${linkBtn("Who's logged in",'profile','users','btn btn-primary')}${linkBtn('Manage teams','network/teams','users','btn btn-outline')}${linkBtn('Manage players','network/players','user','btn btn-outline')}${linkBtn('Manage tournaments','tournaments','trophy','btn btn-outline')}${linkBtn('Manage matches','matches','ball','btn btn-outline')}</div>`
-        : `<div class="auth-note">You are signed in as a regular member. You can follow teams and players, post and cheer in Community, update your profile, and place demo store orders. Only an admin can manage matches, live scoring, tournaments, teams, players, and listings.</div>`}
+        : `<div class="auth-note">You are signed in as a regular member. You can follow teams and players, post and cheer in Chats, update your profile, and place demo store orders. Only an admin can manage matches, live scoring, tournaments, teams, players, and listings.</div>`}
       <div class="panel-actions">${linkBtn('My account','profile','user','btn btn-outline')}${button('Sign out','logout','','btn btn-danger-outline')}</div>
     </div>`;
   } else if(type==='confirmDeleteTeam') {
@@ -266,8 +276,27 @@ export function modalView(s,ui,type,data={}) {
     body=admin?startForm(s,data.id):`<div class="form-body"><div class="auth-error">Only an admin can start matches.</div></div>`;
   }
   else if(type==='openers') {
-    title='Set opening batters';
+    const m=match(s,data.id);
+    title=isSingleBatter(m)?'Set opening batter':'Set opening batters';
     body=admin?openerForm(s,data.id):`<div class="form-body"><div class="auth-error">Only an admin can score matches.</div></div>`;
+  }
+  else if(type==='nextBowler') {
+    const m=match(s,data.id);
+    if(!m) return '';
+    const st=inningsState(m,m.innings.length-1,s.teams);
+    const bowlTeam=team(s,st.bowlingTeamId);
+    const nextOverNum=Math.floor(st.balls/6)+1;
+    title=`Select next bowler · Over ${nextOverNum}`;
+    const rows=st.bowlingOrder.map(pid=>{
+      const blocked=st.blockedBowlerId===pid;
+      const prev=st.lastCompletedBowlerId===pid;
+      const b=st.bowling[pid]||{runs:0,balls:0,wickets:0};
+      const sub=`${oversText(b.balls)} ov · ${b.runs} runs · ${b.wickets} wkts${blocked?' · 2 overs in a row (max)':prev?' · Bowled last over':''}`;
+      return `<button type="button" class="profile-choice" data-action="pickNextBowler" data-id="${esc(m.id)}" data-bowler-id="${esc(pid)}" ${blocked?'disabled':''}>${avatar(player(s,pid),36)}<span><b>${esc(player(s,pid))}</b><small>${esc(sub)}</small></span>${blocked?'':icon('chevron',16)}</button>`;
+    }).join('');
+    body=admin
+      ? `<div class="form-body"><p class="muted">Over ${Math.floor(st.balls/6)} complete. Choose the bowler for Over ${nextOverNum} (${esc(bowlTeam.name)}).</p><div class="profile-list">${rows}</div></div><div class="modal-footer"><button type="button" class="btn btn-outline" data-action="closeModal">Cancel</button>${button('Undo last ball','undo','undo','btn btn-outline',`data-id="${esc(m.id)}"`)}</div>`
+      : `<div class="form-body"><div class="auth-error">Only an admin can score matches.</div></div>`;
   }
   else if(['extra','wicket','editBall','shot'].includes(type)) {
     title={extra:'Record an extra',wicket:'Record a wicket',editBall:'Edit delivery',shot:'Shot direction'}[type];
@@ -275,7 +304,7 @@ export function modalView(s,ui,type,data={}) {
   }
   else if(type==='editMatch') {
     const m=match(s,data.id); title='Edit match details';
-    body=admin?form('editMatch',field('Venue','venue',input('venue',m.venue,'required maxlength="100"'))+field('Date and time','date',dateInput(m.date))+(m.status==='upcoming'?field('Overs per side','overs',input('overs',m.overs,'type="number" min="1" max="100" required')):''),submit('Save details'),`data-id="${m.id}"`):`<div class="form-body"><div class="auth-error">Only an admin can edit match details.</div></div>`;
+    body=admin?form('editMatch',field('Venue','venue',input('venue',m.venue,'required maxlength="100"'))+field('Date and time','date',dateInput(m.date))+(m.status==='upcoming'?field('Overs per side','overs',input('overs',m.overs,'type="number" min="1" max="100" required'))+field('Batting format','battingMode',select('battingMode',[['pairs','Standard (2 batters)'],['single','Single batter (1 batter at a time)']],isSingleBatter(m)?'single':'pairs')):''),submit('Save details'),`data-id="${m.id}"`):`<div class="form-body"><div class="auth-error">Only an admin can edit match details.</div></div>`;
   } else if(type==='stream') {
     const m=match(s,data.id); title='Attach a live stream';
     body=admin?form('stream',field('Public stream URL','url',input('url',m.streamUrl||'','type="url" placeholder="https://…"'),'Paste a link from your streaming provider. Clear the field to remove it.'),submit('Save link'),`data-id="${m.id}"`):`<div class="form-body"><div class="auth-error">Only an admin can update stream links.</div></div>`;
@@ -311,6 +340,8 @@ export function modalView(s,ui,type,data={}) {
       : `<div class="pwa-card"><h4>Install on Android or Desktop</h4><ol class="pwa-steps"><li>Open this page in <strong>Chrome</strong> or <strong>Edge</strong>.</li><li>Tap the menu (<strong>⋮</strong>) and select <strong>Install app</strong> or <strong>Add to Home screen</strong>.</li><li>For a standalone Android <code>.apk</code>, enter your live app URL on <strong>pwabuilder.com</strong>.</li></ol></div>`;
     const pushSection=!pwa.pushSupported
       ? `<div class="auth-note">Push notifications require a modern browser over HTTPS (and on iPhone, iOS 16.4+ opened from the Home Screen).</div>`
+      : !ui.user
+      ? `<div class="pwa-card"><h4>Live push alerts</h4><p class="muted">Sign in to enable live notifications — match alerts are sent to all logged-in users.</p>${button('Sign in','auth','user','btn btn-primary')}</div>`
       : pwa.subscribed
       ? `<div class="pwa-status pwa-ok">${icon('bell',17)}<span>Live match alerts are <strong>enabled</strong> on this device.</span></div><div class="panel-actions">${button('Send test alert','pushTest','bell','btn btn-outline')}${button('Turn off alerts','pushUnsubscribe','','btn btn-danger-outline')}</div>`
       : `<div class="pwa-card"><h4>Live push alerts</h4><p class="muted">Get free instant notifications for match starts, wickets, 50s/100s, and final results.</p>${button('Enable live alerts','pushSubscribe','bell','btn btn-primary')}</div>`;

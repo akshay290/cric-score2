@@ -1,4 +1,4 @@
-const CACHE_NAME = 'cric-score-shell-v5';
+const CACHE_NAME = 'cric-score-shell-v13';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -40,8 +40,8 @@ self.addEventListener('fetch', event => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never cache SSE event stream or auth endpoints
-  if (url.pathname === '/api/events' || url.pathname.startsWith('/api/auth/') || url.pathname.startsWith('/api/push/')) {
+  // Never cache non-state API routes (auth, admin, push, SSE)
+  if (url.pathname.startsWith('/api/') && url.pathname !== '/api/state') {
     return;
   }
 
@@ -77,7 +77,28 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Stale-while-revalidate for static assets
+  // Network-first for app scripts, styles, and manifest so updates apply immediately on reopen
+  if (
+    url.pathname.endsWith('.js') ||
+    url.pathname.endsWith('.css') ||
+    url.pathname.endsWith('.html') ||
+    url.pathname.endsWith('.webmanifest')
+  ) {
+    event.respondWith(
+      fetch(req, { cache: 'no-cache' })
+        .then(res => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then(cache => cache.put(req, copy)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() => caches.match(req)),
+    );
+    return;
+  }
+
+  // Stale-while-revalidate for static images and icons
   event.respondWith(
     caches.match(req).then(cached => {
       const fetchPromise = fetch(req)

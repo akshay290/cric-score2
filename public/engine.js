@@ -5,6 +5,8 @@ export const extraNames = { wide: 'Wd', noBall: 'Nb', bye: 'B', legBye: 'Lb' };
 export const ALLOWED_BAT_RUNS = [0, 1, 2, 4, 6];
 export const ALLOWED_EXTRA_RUNS = [1, 2, 4];
 export const wicketTypes = ['Bowled', 'Caught', 'LBW', 'Run out', 'Stumped', 'Hit wicket'];
+export const isSingleBatter = match => match?.battingMode === 'single';
+export const battingModeLabel = match => isSingleBatter(match) ? 'Single batter' : 'Standard (2 batters)';
 export function teamFor(teams, id) { return teams.find(t => t.id === id) || { id, name: 'Unknown team', short: 'UNK', playerIds: [] }; }
 export function playerName(players, id) { return players.find(p => p.id === id)?.name || 'Unknown player'; }
 export function lineup(match, teams, id) { return match.lineups?.[id] || teamFor(teams, id).playerIds || []; }
@@ -37,18 +39,19 @@ export function inningsState(match, index, teams) {
   const battingTeamId = innings.battingTeamId;
   const bowlingTeamId = battingTeamId === match.teamAId ? match.teamBId : match.teamAId;
   const roster = lineup(match, teams, battingTeamId);
+  const single = isSingleBatter(match);
   const openers = (innings.openers || []).filter(id => roster.includes(id));
-  const openersSelected = openers.length === 2 && openers[0] !== openers[1];
+  const openersSelected = single ? openers.length === 1 : (openers.length === 2 && openers[0] !== openers[1]);
   const battingOrder = openersSelected ? [...openers, ...roster.filter(id => !openers.includes(id))] : roster;
   const bowlingOrder = lineup(match, teams, bowlingTeamId);
   const batting = Object.fromEntries(battingOrder.map(id => [id, { id, runs: 0, balls: 0, fours: 0, sixes: 0, out: '' }]));
   const bowling = Object.fromEntries(bowlingOrder.map(id => [id, { id, balls: 0, runs: 0, wickets: 0, wides: 0, noBalls: 0, maidens: 0 }]));
-  let striker = battingOrder[0], nonStriker = battingOrder[1];
+  let striker = battingOrder[0], nonStriker = single ? null : battingOrder[1];
   const used = new Set([striker, nonStriker].filter(Boolean));
   let runs = 0, wickets = 0, balls = 0, extras = 0, lastBowler = null;
-  const falls = [], timeline = [], overRuns = [], overBowlerRuns = {}, shots = [];
+  const falls = [], timeline = [], overRuns = [], overBowlers = {}, overBowlerRuns = {}, shots = [];
   for (const [eventIndex, e] of (innings.events || []).entries()) {
-    if (e.kind === 'swap') { [striker, nonStriker] = [nonStriker, striker]; continue; }
+    if (e.kind === 'swap') { if (!single) [striker, nonStriker] = [nonStriker, striker]; continue; }
     const beforeStriker = striker;
     const legal = !['wide', 'noBall'].includes(e.extra);
     const batRuns = e.extra && e.extra !== 'noBall' ? 0 : (e.runs || 0);
@@ -75,7 +78,8 @@ export function inningsState(match, index, teams) {
       if (e.extra === 'noBall') b.noBalls++;
     }
     if (e.wicket) {
-      const outId = e.out === 'nonStriker' ? nonStriker : striker;
+      const dismissedRole = single ? 'striker' : e.out;
+      const outId = dismissedRole === 'nonStriker' ? nonStriker : striker;
       if (outId && batting[outId]) {
         wickets++;
         batting[outId].out = e.wicket;
@@ -87,17 +91,18 @@ export function inningsState(match, index, teams) {
           ? e.nextBatterId
           : battingOrder.find(id => !used.has(id));
         if (incoming) used.add(incoming);
-        if (e.out === 'nonStriker') nonStriker = incoming;
+        if (dismissedRole === 'nonStriker') nonStriker = incoming;
         else striker = incoming;
       }
     }
     const running = e.extra === 'wide' ? extraRuns - 1 : e.extra === 'noBall' ? batRuns : e.extra ? extraRuns : batRuns;
-    if (running % 2 === 1) [striker, nonStriker] = [nonStriker, striker];
+    if (!single && running % 2 === 1) [striker, nonStriker] = [nonStriker, striker];
     const overIndex = Math.floor((balls - (legal ? 1 : 0)) / 6);
     overRuns[overIndex] = (overRuns[overIndex] || 0) + total;
+    overBowlers[overIndex] = bowlerId;
     timeline.push({ ...e, eventIndex, legal, total, score: runs, wickets, balls, over: overIndex, strikerId: beforeStriker, label: eventLabel(e), bowlerId });
     if (e.direction != null && batRuns > 0) shots.push({ direction: Number(e.direction), runs: batRuns, playerId: beforeStriker });
-    if (legal && balls % 6 === 0) [striker, nonStriker] = [nonStriker, striker];
+    if (!single && legal && balls % 6 === 0) [striker, nonStriker] = [nonStriker, striker];
   }
   for (const [key, value] of Object.entries(overBowlerRuns)) {
     const [over, id] = key.split(':');
@@ -114,19 +119,28 @@ export function inningsState(match, index, teams) {
   const currentOver = Math.floor(balls / 6);
   const overStarted = timeline.some(e => e.over === currentOver);
   const isCurrentInnings = index === match.innings.length - 1;
+  const overComplete = Boolean(timeline.length > 0 && balls > 0 && balls % 6 === 0 && !overStarted);
+  const lastCompletedBowlerId = overComplete ? (overBowlers[currentOver - 1] || lastBowler || null) : null;
+  const prevCompletedBowlerId = overComplete && currentOver >= 2 ? (overBowlers[currentOver - 2] || null) : null;
+  const blockedBowlerId = (overComplete && lastCompletedBowlerId && prevCompletedBowlerId && lastCompletedBowlerId === prevCompletedBowlerId) ? lastCompletedBowlerId : null;
   const bowlerSelected = Boolean(!isCurrentInnings || match.bowlerId || timeline.some(e => e.over === currentOver));
   const needsInningsSetup = Boolean(isCurrentInnings && !timeline.length && (!openersSelected || !match.bowlerId));
   const target = index === 1 ? inningsState(match, 0, teams).runs + 1 : null;
-  const allOut = wickets >= Math.max(1, battingOrder.length - 1);
+  const maxWickets = single ? Math.max(1, battingOrder.length) : Math.max(1, battingOrder.length - 1);
+  const allOut = wickets >= maxWickets;
   const availableBatters = battingOrder.filter(id => !used.has(id));
   const finished = Boolean(innings.forcedEnd || balls >= match.overs * 6 || allOut || (target != null && runs >= target));
-  return { battingTeamId, bowlingTeamId, battingOrder, bowlingOrder, batting, bowling, striker, nonStriker, currentBowlerId, runs, wickets, balls, extras, falls, timeline, overRuns, shots, target, allOut, finished, overStarted, availableBatters, openersSelected, bowlerSelected, needsInningsSetup };
+  const needsNextBowler = Boolean(isCurrentInnings && !finished && overComplete && !match.bowlerId);
+  return { battingTeamId, bowlingTeamId, battingOrder, bowlingOrder, batting, bowling, striker, nonStriker, currentBowlerId, runs, wickets, balls, extras, falls, timeline, overRuns, shots, target, allOut, finished, overStarted, overComplete, lastCompletedBowlerId, blockedBowlerId, availableBatters, openersSelected, bowlerSelected, needsInningsSetup, needsNextBowler, singleBatter: single, maxWickets };
 }
 export function matchResult(match, teams) {
   if (!match.innings || match.innings.length < 2) return '';
   const a = inningsState(match, 0, teams), b = inningsState(match, 1, teams);
   if (b.runs === a.runs) return 'Match tied';
-  if (b.runs > a.runs) return teamFor(teams, b.battingTeamId).name + ' won by ' + Math.max(0, b.battingOrder.length - 1 - b.wickets) + ' wickets';
+  if (b.runs > a.runs) {
+    const remaining = Math.max(0, (isSingleBatter(match) ? b.battingOrder.length : b.battingOrder.length - 1) - b.wickets);
+    return teamFor(teams, b.battingTeamId).name + ' won by ' + remaining + ' wicket' + (remaining === 1 ? '' : 's');
+  }
   return teamFor(teams, a.battingTeamId).name + ' won by ' + (a.runs - b.runs) + ' runs';
 }
 export function settleMatch(match, teams) {

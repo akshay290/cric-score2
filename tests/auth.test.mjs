@@ -1,7 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { createAuthStore, checkActionAccess, hashPassword, verifyPassword } from '../auth.mjs';
+import {
+  createAuthStore,
+  checkActionAccess,
+  hashPassword,
+  verifyPassword,
+  extractCookieToken,
+  buildSessionCookie,
+  buildClearSessionCookie,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_MS,
+} from '../auth.mjs';
 import { applyAction } from '../actions.mjs';
 
 function makeAuthDb(env = {}) {
@@ -222,4 +232,102 @@ test('listActiveSessions tracks logged-in users, devices, recent logins, and omi
   snapshot = auth.listActiveSessions();
   assert.equal(snapshot.activeUsers.some(u => u.id === m1.user.id), false);
   assert.equal(snapshot.activeUsers.length, 1);
+});
+
+test('cookie auth helper parses cookies, enforces precedence, and extends expiring active sessions', async () => {
+  const { db, auth } = makeAuthDb();
+  const { user, token } = await auth.signup({ name: 'Cookie User', email: 'cookie@club.com', password: 'PlayerPassword1!' });
+
+  const setCookie = buildSessionCookie(token);
+  assert.match(setCookie, new RegExp(`^${SESSION_COOKIE_NAME}=${token};`));
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /Secure/);
+  assert.match(setCookie, /SameSite=None/);
+  assert.match(setCookie, /Partitioned/);
+  assert.match(setCookie, /Expires=/);
+  assert.match(buildClearSessionCookie(), /Max-Age=0/);
+  assert.match(buildClearSessionCookie(), /Expires=Thu, 01 Jan 1970 00:00:00 GMT/);
+
+  const cookieHeader = `foo=bar; ${SESSION_COOKIE_NAME}=${token}; other=1`;
+  assert.equal(extractCookieToken(cookieHeader), token);
+  assert.equal(extractCookieToken('foo=bar'), null);
+  assert.equal(extractCookieToken(`${SESSION_COOKIE_NAME}=short`), null);
+
+  // Cookie authentication works when Authorization header is absent
+  const cookieAuth = auth.getAuthFromRequest({ headers: { cookie: cookieHeader } });
+  assert.equal(cookieAuth.source, 'cookie');
+  assert.equal(cookieAuth.user.id, user.id);
+
+  // Invalid Authorization header does not silently fall back to cookie
+  const badBearer = auth.getAuthFromRequest({ headers: { authorization: 'Bearer invalid_token_value_123456', cookie: cookieHeader } });
+  assert.equal(badBearer.user, null);
+
+  // Active session with less than half TTL remaining is extended automatically
+  const soon = Date.now() + Math.floor(SESSION_TTL_MS / 4);
+  db.prepare('UPDATE sessions SET expires_at = ?').run(soon);
+  assert.equal(auth.getUserFromToken(token).id, user.id);
+  const renewed = db.prepare('SELECT expires_at FROM sessions LIMIT 1').get();
+  assert.ok(Number(renewed.expires_at) > soon + Math.floor(SESSION_TTL_MS / 2));
+});
+
+test('primary admin can add and remove delegated admins while delegated admins cannot manage roles', async () => {
+  const { db, auth } = makeAuthDb();
+  const primary = await auth.setupAdmin({ name: 'Owner', email: 'owner@club.com', password: 'OwnerPassword1!' });
+  const m1 = await auth.signup({ name: 'CoAdmin', email: 'co@club.com', password: 'MemberPassword1!' });
+  const m2 = await auth.signup({ name: 'Player', email: 'player@club.com', password: 'MemberPassword1!' });
+
+  assert.equal(primary.user.isPrimaryAdmin, true);
+  assert.equal(m1.user.isPrimaryAdmin, false);
+  assert.equal(checkActionAccess('createMatch', m1.user).status, 403);
+
+  // Regular user cannot manage admins
+  assert.throws(() => auth.setUserAdminRole(m1.user, m2.user.id, true), /primary admin/);
+
+  // Primary admin promotes m1 to delegated admin
+  const promoted = auth.setUserAdminRole(primary.user, m1.user.id, true);
+  assert.equal(promoted.role, 'admin');
+  assert.equal(promoted.isPrimaryAdmin, false);
+
+  // Existing session reflects promoted admin role immediately
+  const m1Now = auth.getUserFromToken(m1.token);
+  assert.equal(m1Now.role, 'admin');
+  assert.equal(m1Now.isPrimaryAdmin, false);
+  assert.equal(checkActionAccess('createMatch', m1Now).ok, true);
+  assert.equal(checkActionAccess('ball', m1Now).ok, true);
+  assert.equal(checkActionAccess('deleteTeam', m1Now).ok, true);
+
+  // Delegated admin CANNOT promote or demote anyone (including primary admin)
+  assert.throws(() => auth.setUserAdminRole(m1Now, m2.user.id, true), /primary admin/);
+  assert.throws(() => auth.setUserAdminRole(m1Now, primary.user.id, false), /primary admin/);
+
+  // Primary admin cannot remove themselves
+  assert.throws(() => auth.setUserAdminRole(primary.user, primary.user.id, false), /own admin role/);
+
+  // Primary admin removes admin access from m1 — existing session immediately drops back to user
+  const demoted = auth.setUserAdminRole(primary.user, m1.user.id, false);
+  assert.equal(demoted.role, 'user');
+  const m1After = auth.getUserFromToken(m1.token);
+  assert.equal(m1After.role, 'user');
+  assert.equal(checkActionAccess('createMatch', m1After).status, 403);
+
+  // Legacy database migration backfills earliest admin as primary admin
+  const legacyDb = new DatabaseSync(':memory:');
+  legacyDb.exec(`
+    CREATE TABLE users (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'user',
+      city TEXT NOT NULL DEFAULT '',
+      player_id TEXT,
+      created_at TEXT NOT NULL
+    );
+  `);
+  legacyDb.prepare('INSERT INTO users (id, name, email, password_hash, role, city, player_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .run('legacy-admin', 'Legacy', 'legacy@club.com', 'scrypt$aa$bb', 'admin', '', null, '2026-01-01T00:00:00.000Z');
+  const legacyAuth = createAuthStore(legacyDb, {});
+  const listed = legacyAuth.listUsers();
+  assert.equal(listed[0].isPrimaryAdmin, true);
+  assert.equal(db.prepare('SELECT is_primary_admin FROM users WHERE id = ?').get(primary.user.id).is_primary_admin, 1);
 });
